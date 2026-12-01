@@ -1,0 +1,298 @@
+# Builds the Kursoro installers for one version and publishes them as a draft release here.
+#
+# Started by hand only (Actions -> Release -> Run workflow), by the maintainers.
+# The build output is never printed: it is encrypted, and only the maintainers can read it.
+
+name: Release
+run-name: ${{ inputs.test && 'Test build' || 'Release' }} ${{ inputs.version }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to build, e.g. 1.0.8"
+        required: true
+      platforms:
+        description: "Platforms (comma-separated: windows, macos, linux; empty = all)"
+        required: false
+        default: ""
+      test:
+        description: "Test build: build and check, publish nothing"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.version }}
+  cancel-in-progress: false
+
+env:
+  VERSION: ${{ inputs.version }}
+  TAG: v${{ inputs.version }}
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  draft:
+    name: Draft release
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - name: Check the version
+        shell: bash
+        env:
+          SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
+          SOURCE_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Not a version: $VERSION"; exit 1; }
+          GIT_TERMINAL_PROMPT=0 git clone --quiet --depth 1 --branch "$TAG" \
+            "https://git:${SOURCE_TOKEN}@github.com/${SOURCE_REPO}.git" src > /dev/null 2>&1 \
+            || { echo "::error::$TAG not found"; exit 1; }
+          found=$(node -p "require('./src/src-tauri/tauri.conf.json').version")
+          rm -rf src
+          [[ "$found" == "$VERSION" ]] || { echo "::error::$TAG builds version $found"; exit 1; }
+          echo "Version $VERSION: ok"
+
+      - name: Platforms
+        id: matrix
+        shell: bash
+        env:
+          PLATFORMS: ${{ inputs.platforms }}
+        run: |
+          node -e '
+            const all = [
+              { key: "windows", name: "Windows", os: "windows-latest", targets: "", args: "--bundles nsis" },
+              { key: "macos", name: "macOS", os: "macos-latest", targets: "aarch64-apple-darwin,x86_64-apple-darwin", args: "--target universal-apple-darwin --bundles app,dmg" },
+              { key: "linux", name: "Linux", os: "ubuntu-24.04", targets: "", args: "--bundles deb,rpm,appimage" },
+            ];
+            const want = (process.env.PLATFORMS || "").split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
+            const include = want.length ? all.filter((p) => want.includes(p.key)) : all;
+            if (!include.length) { console.log("::error::No platform matches: " + process.env.PLATFORMS); process.exit(1); }
+            require("fs").appendFileSync(process.env.GITHUB_OUTPUT, "matrix=" + JSON.stringify({ include }) + "\n");
+            console.log(include.map((p) => p.name).join(", "));
+          '
+
+      - name: Create or reuse the draft
+        if: ${{ !inputs.test }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --json isDraft --jq .isDraft > draft.txt 2> /dev/null; then
+            [[ "$(cat draft.txt)" == "true" ]] || { echo "::error::$TAG is already published"; exit 1; }
+            echo "Reusing the draft $TAG"
+          else
+            gh release create "$TAG" --draft --target main --title "Kursoro $VERSION" \
+              --notes "Kursoro $VERSION" > /dev/null
+            echo "Draft $TAG created"
+          fi
+
+  build:
+    name: Build (${{ matrix.name }})
+    needs: draft
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.draft.outputs.matrix) }}
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      LOG: ${{ github.workspace }}/build.log
+    steps:
+      # Every command's output goes to build.log, encrypted at the end; here only "step: ok".
+      - name: Prepare
+        env:
+          SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
+          SOURCE_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+        run: |
+          set -euo pipefail
+          : > "$LOG"
+          GIT_TERMINAL_PROMPT=0 git clone --quiet --depth 1 --branch "$TAG" \
+            "https://git:${SOURCE_TOKEN}@github.com/${SOURCE_REPO}.git" src >> "$LOG" 2>&1
+          git -C src remote remove origin
+          echo "Source: ok"
+
+      - name: Tools
+        run: |
+          set -euo pipefail
+          case "$RUNNER_OS" in
+            Linux)
+              sudo apt-get update >> "$LOG" 2>&1
+              sudo apt-get install -y --no-install-recommends \
+                libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
+                libxdo-dev libssl-dev build-essential pkg-config file rpm \
+                libpipewire-0.3-dev libclang-dev nasm >> "$LOG" 2>&1 ;;
+            macOS) brew install nasm >> "$LOG" 2>&1 ;;
+            Windows)
+              choco install nasm -y --no-progress >> "$LOG" 2>&1
+              echo "C:\\Program Files\\NASM" >> "$GITHUB_PATH" ;;
+          esac
+          rustup toolchain install stable --profile minimal >> "$LOG" 2>&1
+          if [[ -n "${{ matrix.targets }}" ]]; then
+            rustup target add $(echo "${{ matrix.targets }}" | tr ',' ' ') >> "$LOG" 2>&1
+          fi
+          echo "Tools: ok"
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      - name: Dependencies
+        working-directory: src
+        run: |
+          npm ci >> "$LOG" 2>&1
+          echo "Dependencies: ok"
+
+      - name: Signing
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          MACOS_CERTIFICATE: ${{ secrets.MACOS_SELFSIGNED_CERTIFICATE }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_SELFSIGNED_CERTIFICATE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          export_var() { # name value (multi-line safe)
+            local delim="EOF_$(openssl rand -hex 8)"
+            { echo "$1<<$delim"; echo "$2"; echo "$delim"; } >> "$GITHUB_ENV"
+          }
+          [[ -n "$TAURI_SIGNING_PRIVATE_KEY" ]] || { echo "::error::The update signing key is missing"; exit 1; }
+          export_var TAURI_SIGNING_PRIVATE_KEY "$TAURI_SIGNING_PRIVATE_KEY"
+          export_var TAURI_SIGNING_PRIVATE_KEY_PASSWORD "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD"
+          selfsigned=false
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            [[ -n "$MACOS_CERTIFICATE" ]] || { echo "::error::The macOS certificate is missing"; exit 1; }
+            # The same certificate on every build: macOS keeps the app's permissions across updates.
+            kc="$RUNNER_TEMP/sign.keychain-db"
+            kcpw="$(openssl rand -hex 16)"
+            {
+              security create-keychain -p "$kcpw" "$kc"
+              security set-keychain-settings -lut 21600 "$kc"
+              security unlock-keychain -p "$kcpw" "$kc"
+              echo "$MACOS_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/cs.p12"
+              security import "$RUNNER_TEMP/cs.p12" -k "$kc" -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
+              rm -f "$RUNNER_TEMP/cs.p12"
+              security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kcpw" "$kc"
+              security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+              security find-certificate -c "Kursoro Code Signing" -p "$kc" > "$RUNNER_TEMP/cs.pem"
+              sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "$RUNNER_TEMP/cs.pem"
+            } >> "$LOG" 2>&1
+            identity=$(security find-identity -v -p codesigning "$kc" | awk '/Kursoro Code Signing/ { print $2; exit }')
+            [[ -n "$identity" ]] || { echo "::error::The macOS certificate cannot sign code"; exit 1; }
+            echo "::add-mask::$identity"
+            export_var APPLE_SIGNING_IDENTITY "$identity"
+            selfsigned=true
+          fi
+          SELFSIGNED="$selfsigned" node -e '
+            const o = { bundle: { createUpdaterArtifacts: true } };
+            if (process.env.SELFSIGNED === "true") o.bundle.macOS = { hardenedRuntime: false };
+            require("fs").writeFileSync(process.argv[1], JSON.stringify(o));
+          ' "$RUNNER_TEMP/release.json"
+          echo "Signing: ok"
+
+      - name: Build
+        working-directory: src
+        env:
+          KURSORO_LICENSE_PUBKEY: ${{ secrets.LICENSE_PUBKEY }}
+        run: |
+          set -euo pipefail
+          npx tauri build ${{ matrix.args }} --config "$RUNNER_TEMP/release.json" >> "$LOG" 2>&1 \
+            || { echo "::error::Build failed (details in the encrypted log)"; exit 1; }
+          echo "Build: ok"
+
+      - name: Upload
+        working-directory: src
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          one() { [[ $# -eq 1 ]] || { echo "::error::Expected one file, found $#"; exit 1; }; echo "$1"; }
+          mkdir -p ../out
+          case "$RUNNER_OS" in
+            Windows)
+              b=target/release/bundle
+              exe=$(one $b/nsis/*-setup.exe)
+              cp "$exe" "$exe.sig" ../out/
+              cp "$exe" ../out/Kursoro-Windows-x64-setup.exe ;;
+            macOS)
+              b=target/universal-apple-darwin/release/bundle
+              dmg=$(one $b/dmg/*.dmg)
+              app=$(one $b/macos/*.app.tar.gz)
+              cp "$dmg" ../out/
+              cp "$app" ../out/Kursoro_universal.app.tar.gz
+              cp "$app.sig" ../out/Kursoro_universal.app.tar.gz.sig
+              cp "$dmg" ../out/Kursoro-macOS-universal.dmg ;;
+            Linux)
+              b=target/release/bundle
+              img=$(one $b/appimage/*.AppImage); deb=$(one $b/deb/*.deb); rpm=$(one $b/rpm/*.rpm)
+              cp "$img" "$img.sig" "$deb" "$deb.sig" "$rpm" "$rpm.sig" ../out/
+              cp "$img" ../out/Kursoro-Linux-x86_64.AppImage
+              cp "$deb" ../out/Kursoro-Linux-amd64.deb
+              cp "$rpm" ../out/Kursoro-Linux-x86_64.rpm ;;
+          esac
+          if [[ "${{ inputs.test }}" != "true" ]]; then
+            gh release upload "$TAG" ../out/* --clobber >> "$LOG" 2>&1
+          fi
+          (cd ../out && ls -1)
+
+      # Always, also after a failure: the full output, readable only with the maintainers' key.
+      - name: Encrypt the build log
+        if: always()
+        env:
+          LOG_KEY: ${{ secrets.BUILD_LOG_PUBKEY }}
+        run: |
+          set -euo pipefail
+          [[ -f "$LOG" ]] || : > "$LOG"
+          printf '%s\n' "$LOG_KEY" > "$RUNNER_TEMP/log.pub.pem"
+          key=$(openssl rand -hex 32)
+          echo "::add-mask::$key"
+          mkdir -p sealed
+          openssl enc -aes-256-cbc -pbkdf2 -salt -in "$LOG" -out sealed/build.log.enc -pass "pass:$key"
+          printf '%s' "$key" | openssl pkeyutl -encrypt -pubin -inkey "$RUNNER_TEMP/log.pub.pem" \
+            -pkeyopt rsa_padding_mode:oaep -out sealed/build.key.enc
+          rm -f "$LOG"
+
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: build-log-${{ matrix.key }}
+          path: sealed/
+          retention-days: 14
+
+  feed:
+    name: Update feed
+    needs: build
+    if: ${{ !inputs.test }}
+    runs-on: ubuntu-latest
+    steps:
+      # latest.json: the version and, per platform, the update package and its signature.
+      - name: latest.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir sigs
+          gh release download "$TAG" --pattern "*.sig" --dir sigs
+          node -e '
+            const fs = require("fs");
+            const base = `https://github.com/${process.env.GH_REPO}/releases/latest/download/`;
+            const platforms = {};
+            const add = (keys, file) => {
+              const signature = fs.readFileSync("sigs/" + file + ".sig", "utf8").trim();
+              for (const k of keys) platforms[k] = { signature, url: base + file };
+            };
+            for (const sig of fs.readdirSync("sigs")) {
+              const file = sig.slice(0, -4);
+              if (file.endsWith("-setup.exe")) add(["windows-x86_64", "windows-x86_64-nsis"], file);
+              else if (file.endsWith(".AppImage")) add(["linux-x86_64", "linux-x86_64-appimage"], file);
+              else if (file.endsWith(".deb")) add(["linux-x86_64-deb"], file);
+              else if (file.endsWith(".rpm")) add(["linux-x86_64-rpm"], file);
+              else if (file.endsWith(".app.tar.gz"))
+                add(["darwin-aarch64", "darwin-x86_64", "darwin-aarch64-app", "darwin-x86_64-app"], file);
+            }
+            const feed = { version: process.env.VERSION, notes: "", pub_date: new Date().toISOString(), platforms };
+            fs.writeFileSync("latest.json", JSON.stringify(feed, null, 2));
+            console.log(Object.keys(platforms).join(", "));
+          '
+          gh release upload "$TAG" latest.json --clobber > /dev/null
