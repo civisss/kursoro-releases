@@ -1,0 +1,36 @@
+name: Tools
+description: Rust, NASM and (Linux) the system libraries the app links, printing nothing (output in $LOG).
+inputs:
+  targets:
+    description: Extra Rust targets, comma-separated
+    required: false
+    default: ""
+  components:
+    description: Extra Rust components, space-separated (clippy, rustfmt)
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        TARGETS: ${{ inputs.targets }}
+        COMPONENTS: ${{ inputs.components }}
+      run: |
+        set -euo pipefail
+        case "$RUNNER_OS" in
+          Linux)
+            sudo apt-get update >> "$LOG" 2>&1
+            sudo apt-get install -y --no-install-recommends \
+              libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
+              libxdo-dev libssl-dev build-essential pkg-config file rpm \
+              libpipewire-0.3-dev libclang-dev nasm >> "$LOG" 2>&1 ;;
+          macOS) brew install nasm >> "$LOG" 2>&1 ;;
+          Windows)
+            choco install nasm -y --no-progress >> "$LOG" 2>&1
+            echo "C:\\Program Files\\NASM" >> "$GITHUB_PATH" ;;
+        esac
+        rustup toolchain install stable --profile minimal >> "$LOG" 2>&1
+        [[ -z "$COMPONENTS" ]] || rustup component add $COMPONENTS >> "$LOG" 2>&1
+        [[ -z "$TARGETS" ]] || rustup target add $(echo "$TARGETS" | tr ',' ' ') >> "$LOG" 2>&1
+        echo "Tools: ok"

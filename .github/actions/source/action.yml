@@ -1,0 +1,29 @@
+name: Source
+description: Clones the source at a branch or tag into ./src, printing nothing (output in $LOG).
+inputs:
+  ref:
+    description: Branch or tag
+    required: true
+  repo:
+    description: The source repository (a secret)
+    required: true
+  token:
+    description: Read-only token for it (a secret)
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        REF: ${{ inputs.ref }}
+        SOURCE_REPO: ${{ inputs.repo }}
+        SOURCE_TOKEN: ${{ inputs.token }}
+      run: |
+        set -euo pipefail
+        : > "$LOG"
+        GIT_TERMINAL_PROMPT=0 git clone --quiet --depth 1 --branch "$REF" \
+          "https://git:${SOURCE_TOKEN}@github.com/${SOURCE_REPO}.git" src >> "$LOG" 2>&1 \
+          || { echo "::error::$REF not found"; exit 1; }
+        # The token must not stay in the clone.
+        git -C src remote remove origin
+        echo "Source: ok"

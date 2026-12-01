@@ -1,6 +1,7 @@
 # Builds the Kursoro installers for one version and publishes them as a draft release here.
 #
-# Started by hand only (Actions -> Release -> Run workflow), by the maintainers.
+# Started by hand only (Actions -> Release -> Run workflow), by the maintainers. Runs the tests
+# (tests.yml) next to the builds; the update feed is written only when both are green.
 # The build output is never printed: it is encrypted, and only the maintainers can read it.
 
 name: Release
@@ -41,17 +42,24 @@ jobs:
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
     steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: .github/actions
+          persist-credentials: false
+
+      - uses: ./.github/actions/source
+        env:
+          LOG: ${{ runner.temp }}/draft.log
+        with:
+          ref: ${{ env.TAG }}
+          repo: ${{ secrets.SOURCE_REPO }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+
       - name: Check the version
         shell: bash
-        env:
-          SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
-          SOURCE_TOKEN: ${{ secrets.SOURCE_TOKEN }}
         run: |
           set -euo pipefail
           [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Not a version: $VERSION"; exit 1; }
-          GIT_TERMINAL_PROMPT=0 git clone --quiet --depth 1 --branch "$TAG" \
-            "https://git:${SOURCE_TOKEN}@github.com/${SOURCE_REPO}.git" src > /dev/null 2>&1 \
-            || { echo "::error::$TAG not found"; exit 1; }
           found=$(node -p "require('./src/src-tauri/tauri.conf.json').version")
           rm -rf src
           [[ "$found" == "$VERSION" ]] || { echo "::error::$TAG builds version $found"; exit 1; }
@@ -90,6 +98,14 @@ jobs:
             echo "Draft $TAG created"
           fi
 
+  tests:
+    name: Tests
+    uses: ./.github/workflows/tests.yml
+    with:
+      ref: v${{ inputs.version }}
+      suite: app
+    secrets: inherit
+
   build:
     name: Build (${{ matrix.name }})
     needs: draft
@@ -103,39 +119,21 @@ jobs:
     env:
       LOG: ${{ github.workspace }}/build.log
     steps:
-      # Every command's output goes to build.log, encrypted at the end; here only "step: ok".
-      - name: Prepare
-        env:
-          SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
-          SOURCE_TOKEN: ${{ secrets.SOURCE_TOKEN }}
-        run: |
-          set -euo pipefail
-          : > "$LOG"
-          GIT_TERMINAL_PROMPT=0 git clone --quiet --depth 1 --branch "$TAG" \
-            "https://git:${SOURCE_TOKEN}@github.com/${SOURCE_REPO}.git" src >> "$LOG" 2>&1
-          git -C src remote remove origin
-          echo "Source: ok"
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: .github/actions
+          persist-credentials: false
 
-      - name: Tools
-        run: |
-          set -euo pipefail
-          case "$RUNNER_OS" in
-            Linux)
-              sudo apt-get update >> "$LOG" 2>&1
-              sudo apt-get install -y --no-install-recommends \
-                libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
-                libxdo-dev libssl-dev build-essential pkg-config file rpm \
-                libpipewire-0.3-dev libclang-dev nasm >> "$LOG" 2>&1 ;;
-            macOS) brew install nasm >> "$LOG" 2>&1 ;;
-            Windows)
-              choco install nasm -y --no-progress >> "$LOG" 2>&1
-              echo "C:\\Program Files\\NASM" >> "$GITHUB_PATH" ;;
-          esac
-          rustup toolchain install stable --profile minimal >> "$LOG" 2>&1
-          if [[ -n "${{ matrix.targets }}" ]]; then
-            rustup target add $(echo "${{ matrix.targets }}" | tr ',' ' ') >> "$LOG" 2>&1
-          fi
-          echo "Tools: ok"
+      # Every command's output goes to build.log, encrypted at the end; here only "step: ok".
+      - uses: ./.github/actions/source
+        with:
+          ref: ${{ env.TAG }}
+          repo: ${{ secrets.SOURCE_REPO }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+
+      - uses: ./.github/actions/tools
+        with:
+          targets: ${{ matrix.targets }}
 
       - uses: actions/setup-node@v5
         with:
@@ -238,32 +236,15 @@ jobs:
           (cd ../out && ls -1)
 
       # Always, also after a failure: the full output, readable only with the maintainers' key.
-      - name: Encrypt the build log
-        if: always()
-        env:
-          LOG_KEY: ${{ secrets.BUILD_LOG_PUBKEY }}
-        run: |
-          set -euo pipefail
-          [[ -f "$LOG" ]] || : > "$LOG"
-          printf '%s\n' "$LOG_KEY" > "$RUNNER_TEMP/log.pub.pem"
-          key=$(openssl rand -hex 32)
-          echo "::add-mask::$key"
-          mkdir -p sealed
-          openssl enc -aes-256-cbc -pbkdf2 -salt -in "$LOG" -out sealed/build.log.enc -pass "pass:$key"
-          printf '%s' "$key" | openssl pkeyutl -encrypt -pubin -inkey "$RUNNER_TEMP/log.pub.pem" \
-            -pkeyopt rsa_padding_mode:oaep -out sealed/build.key.enc
-          rm -f "$LOG"
-
-      - uses: actions/upload-artifact@v5
+      - uses: ./.github/actions/seal-log
         if: always()
         with:
           name: build-log-${{ matrix.key }}
-          path: sealed/
-          retention-days: 14
+          key: ${{ secrets.BUILD_LOG_PUBKEY }}
 
   feed:
     name: Update feed
-    needs: build
+    needs: [build, tests]
     if: ${{ !inputs.test }}
     runs-on: ubuntu-latest
     steps:

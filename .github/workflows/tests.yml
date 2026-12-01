@@ -1,0 +1,145 @@
+# Runs Kursoro's test suites: the app on Windows, macOS and Linux, and the license server.
+#
+# Started by hand (Actions -> Tests -> Run workflow), by every release, and once a week.
+# The output is never printed: it is encrypted, and only the maintainers can read it.
+
+name: Tests
+run-name: Tests ${{ inputs.ref || 'main' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch or tag"
+        required: true
+        default: main
+      suite:
+        description: "What to test"
+        type: choice
+        options: [all, app, server]
+        default: all
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        required: true
+      suite:
+        type: string
+        required: false
+        default: app
+  schedule:
+    - cron: "0 5 * * 1"
+
+permissions:
+  contents: read
+
+env:
+  REF: ${{ inputs.ref || 'main' }}
+  SUITE: ${{ inputs.suite || 'all' }}
+
+jobs:
+  app:
+    name: App (${{ matrix.name }})
+    if: ${{ (inputs.suite || 'all') != 'server' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { key: windows, name: Windows, os: windows-latest }
+          - { key: macos, name: macOS, os: macos-latest }
+          - { key: linux, name: Linux, os: ubuntu-24.04 }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      LOG: ${{ github.workspace }}/test.log
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: .github/actions
+          persist-credentials: false
+
+      - uses: ./.github/actions/source
+        with:
+          ref: ${{ env.REF }}
+          repo: ${{ secrets.SOURCE_REPO }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+
+      - uses: ./.github/actions/tools
+        with:
+          components: clippy rustfmt
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      # Every check runs, even after a failure, so one run reports all of them.
+      - name: Checks
+        working-directory: src
+        run: |
+          failed=0
+          check() { # label command...
+            local label="$1"; shift
+            echo "== $label" >> "$LOG"
+            if "$@" >> "$LOG" 2>&1; then echo "$label: ok"
+            else echo "::error::$label failed (details in the encrypted log)"; failed=1; fi
+          }
+          [[ "$RUNNER_OS" != "Linux" ]] || check "Format" cargo fmt --all -- --check
+          check "Clippy" cargo clippy --workspace --all-targets -- -D warnings
+          check "Tests" cargo test --workspace
+          check "UI tests" node scripts/test-ui.mjs
+          exit $failed
+
+      - uses: ./.github/actions/seal-log
+        if: always()
+        with:
+          name: test-log-${{ matrix.key }}
+          key: ${{ secrets.BUILD_LOG_PUBKEY }}
+
+  server:
+    name: Server
+    if: ${{ (inputs.suite || 'all') == 'all' || inputs.suite == 'server' }}
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      LOG: ${{ github.workspace }}/test.log
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: .github/actions
+          persist-credentials: false
+
+      - uses: ./.github/actions/source
+        with:
+          ref: ${{ env.REF }}
+          repo: ${{ secrets.SOURCE_REPO }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      # Tests use PostgreSQL through Testcontainers (Docker is on the runner).
+      - name: Checks
+        working-directory: src/server
+        run: |
+          failed=0
+          check() { # label command...
+            local label="$1"; shift
+            echo "== $label" >> "$LOG"
+            if "$@" >> "$LOG" 2>&1; then echo "$label: ok"
+            else echo "::error::$label failed (details in the encrypted log)"; failed=1; fi
+          }
+          check "Tests" ./gradlew test --no-daemon --console=plain
+          check "Boot jar" ./gradlew bootJar --no-daemon --console=plain -x test
+          exit $failed
+
+      - uses: ./.github/actions/seal-log
+        if: always()
+        with:
+          name: test-log-server
+          key: ${{ secrets.BUILD_LOG_PUBKEY }}

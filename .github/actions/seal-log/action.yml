@@ -1,0 +1,33 @@
+name: Seal the log
+description: >
+  Encrypts $LOG (AES-256, its key encrypted with RSA-OAEP to the maintainers' public key) and
+  uploads it as an artifact. Only the maintainers' private key opens it.
+inputs:
+  name:
+    description: Artifact name
+    required: true
+  key:
+    description: The maintainers' public key, PEM (a secret)
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        LOG_KEY: ${{ inputs.key }}
+      run: |
+        set -euo pipefail
+        [[ -f "$LOG" ]] || : > "$LOG"
+        printf '%s\n' "$LOG_KEY" > "$RUNNER_TEMP/log.pub.pem"
+        key=$(openssl rand -hex 32)
+        echo "::add-mask::$key"
+        mkdir -p sealed
+        openssl enc -aes-256-cbc -pbkdf2 -salt -in "$LOG" -out sealed/log.enc -pass "pass:$key"
+        printf '%s' "$key" | openssl pkeyutl -encrypt -pubin -inkey "$RUNNER_TEMP/log.pub.pem" \
+          -pkeyopt rsa_padding_mode:oaep -out sealed/key.enc
+        rm -f "$LOG"
+    - uses: actions/upload-artifact@v5
+      with:
+        name: ${{ inputs.name }}
+        path: sealed/
+        retention-days: 14
