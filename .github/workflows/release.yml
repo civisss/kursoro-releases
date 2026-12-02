@@ -84,7 +84,7 @@ jobs:
           node -e '
             const all = [
               { key: "windows", name: "Windows", os: "windows-latest", targets: "", args: "--bundles nsis" },
-              { key: "macos", name: "macOS", os: "macos-14", targets: "aarch64-apple-darwin,x86_64-apple-darwin", args: "--target universal-apple-darwin --bundles app,dmg" },
+              { key: "macos", name: "macOS", os: "macos-15", targets: "aarch64-apple-darwin,x86_64-apple-darwin", args: "--target universal-apple-darwin --bundles app,dmg" },
               { key: "linux", name: "Linux", os: "ubuntu-24.04", targets: "", args: "--bundles deb,rpm,appimage" },
             ];
             const want = (process.env.PLATFORMS || "").split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
