@@ -1,7 +1,9 @@
-# Builds the Kursoro installers for one version and publishes them as a draft release here.
+# Builds, tests and publishes one Kursoro version here, from a branch of the source (main).
 #
-# Started by hand only (Actions -> Release -> Run workflow), by the maintainers. Runs the tests
-# (tests.yml) next to the builds; the update feed is written only when both are green.
+# Started by hand only (Actions -> Release -> Run workflow), by the maintainers. The commit is fixed
+# at the start, so tests and builds all use the same one. Only when the tests (tests.yml) and every
+# build are green does the last job write the update feed and publish the release (which creates its
+# tag here). Red: nothing is published; fix and run again with the same version (the draft is reused).
 # The build output is never printed: it is encrypted, and only the maintainers can read it.
 
 name: Release
@@ -11,8 +13,12 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version to build, e.g. 1.0.8"
+        description: "Version to build, e.g. 1.0.12 (must match the source's tauri.conf.json)"
         required: true
+      ref:
+        description: "Branch to build"
+        required: true
+        default: main
       platforms:
         description: "Platforms (comma-separated: windows, macos, linux; empty = all)"
         required: false
@@ -41,6 +47,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
+      commit: ${{ steps.version.outputs.commit }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -51,18 +58,21 @@ jobs:
         env:
           LOG: ${{ runner.temp }}/draft.log
         with:
-          ref: ${{ env.TAG }}
+          ref: ${{ inputs.ref }}
           repo: ${{ secrets.SOURCE_REPO }}
           token: ${{ secrets.SOURCE_TOKEN }}
 
+      # The commit every other job builds and tests, whatever lands on the branch meanwhile.
       - name: Check the version
+        id: version
         shell: bash
         run: |
           set -euo pipefail
           [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Not a version: $VERSION"; exit 1; }
           found=$(node -p "require('./src/src-tauri/tauri.conf.json').version")
+          echo "commit=$(git -C src rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           rm -rf src
-          [[ "$found" == "$VERSION" ]] || { echo "::error::$TAG builds version $found"; exit 1; }
+          [[ "$found" == "$VERSION" ]] || { echo "::error::The branch builds version $found, not $VERSION"; exit 1; }
           echo "Version $VERSION: ok"
 
       - name: Platforms
@@ -100,9 +110,10 @@ jobs:
 
   tests:
     name: Tests
+    needs: draft
     uses: ./.github/workflows/tests.yml
     with:
-      ref: v${{ inputs.version }}
+      ref: ${{ needs.draft.outputs.commit }}
       suite: app
     secrets: inherit
 
@@ -127,7 +138,7 @@ jobs:
       # Every command's output goes to build.log, encrypted at the end; here only "step: ok".
       - uses: ./.github/actions/source
         with:
-          ref: ${{ env.TAG }}
+          ref: ${{ needs.draft.outputs.commit }}
           repo: ${{ secrets.SOURCE_REPO }}
           token: ${{ secrets.SOURCE_TOKEN }}
 
@@ -243,7 +254,7 @@ jobs:
           key: ${{ secrets.BUILD_LOG_PUBKEY }}
 
   feed:
-    name: Update feed
+    name: Publish
     needs: [build, tests]
     if: ${{ !inputs.test }}
     runs-on: ubuntu-latest
@@ -277,3 +288,10 @@ jobs:
             console.log(Object.keys(platforms).join(", "));
           '
           gh release upload "$TAG" latest.json --clobber > /dev/null
+
+      # Everything is green: publish (the tag is created here now, on this repository's main).
+      - name: Publish the release
+        shell: bash
+        run: |
+          gh release edit "$TAG" --draft=false --latest > /dev/null
+          echo "Kursoro $VERSION published"
