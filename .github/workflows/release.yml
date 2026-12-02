@@ -115,6 +115,9 @@ jobs:
     with:
       ref: ${{ needs.draft.outputs.commit }}
       suite: app
+      # macOS runners are scarce: a second one often never came (cancelled after 15 minutes in the
+      # queue). The macOS build job runs the macOS tests first, on its own machine.
+      skip_macos: true
     secrets: inherit
 
   build:
@@ -145,10 +148,28 @@ jobs:
       - uses: ./.github/actions/tools
         with:
           targets: ${{ matrix.targets }}
+          components: ${{ matrix.key == 'macos' && 'clippy' || '' }}
 
       - uses: actions/setup-node@v5
         with:
           node-version: 22
+
+      # macOS: the tests run here, before the build (one macOS machine for both).
+      - name: Checks (macOS)
+        if: ${{ matrix.key == 'macos' }}
+        working-directory: src
+        run: |
+          failed=0
+          check() { # label command...
+            local label="$1"; shift
+            echo "== $label" >> "$LOG"
+            if "$@" >> "$LOG" 2>&1; then echo "$label: ok"
+            else echo "::error::$label failed (details in the encrypted log)"; failed=1; fi
+          }
+          check "Clippy" cargo clippy --workspace --all-targets -- -D warnings
+          check "Tests" cargo test --workspace
+          check "UI tests" node scripts/test-ui.mjs
+          exit $failed
 
       - name: Dependencies
         working-directory: src

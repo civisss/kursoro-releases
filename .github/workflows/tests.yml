@@ -27,6 +27,11 @@ on:
         type: string
         required: false
         default: app
+      skip_macos:
+        description: "The caller tests macOS itself (a release does it on its macOS build machine)"
+        type: boolean
+        required: false
+        default: false
   schedule:
     - cron: "0 5 * * 1"
 
@@ -44,10 +49,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { key: windows, name: Windows, os: windows-latest }
-          - { key: macos, name: macOS, os: macos-latest }
-          - { key: linux, name: Linux, os: ubuntu-24.04 }
+        include: ${{ fromJSON(inputs.skip_macos && '[{"key":"windows","name":"Windows","os":"windows-latest"},{"key":"linux","name":"Linux","os":"ubuntu-24.04"}]' || '[{"key":"windows","name":"Windows","os":"windows-latest"},{"key":"macos","name":"macOS","os":"macos-latest"},{"key":"linux","name":"Linux","os":"ubuntu-24.04"}]') }}
     runs-on: ${{ matrix.os }}
     defaults:
       run:
